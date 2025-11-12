@@ -12,7 +12,9 @@ use serde::Serialize;
 use tabled::{Table, settings::Style};
 use time::OffsetDateTime;
 
-use crate::cli::{Cli, Command, DeleteArgs, ListArgs, OutputFormat, SourceArgs, SuggestArgs};
+use crate::cli::{
+	ArchiveArgs, Cli, Command, DeleteArgs, ListArgs, OutputFormat, SourceArgs, SuggestArgs,
+};
 use crate::config::{Config, ConfigHandle};
 use crate::model::{ListRow, Repository, SuggestedAction, SuggestionRow};
 use crate::source::RepositoryGateway;
@@ -28,6 +30,7 @@ async fn main() -> Result<()> {
 		Command::List(args) => run_list(args, cli.token).await?,
 		Command::Suggest(args) => run_suggest(args, cli.token, config.config()).await?,
 		Command::Delete(args) => run_delete(args, cli.token, &mut config).await?,
+		Command::Archive(args) => run_archive(args, cli.token, &mut config).await?,
 	}
 
 	Ok(())
@@ -87,7 +90,7 @@ async fn run_delete(
 	}
 
 	if args.bulk {
-		print_bulk_overview(&matching);
+		print_bulk_overview(&matching, "delete");
 		if args.dry_run {
 			println!("Dry run complete — no API calls were made.");
 			return Ok(());
@@ -111,9 +114,9 @@ async fn run_delete(
 			item.inactivity_days,
 			action_label(item.action)
 		);
-		let decision = prompt_repo_action(args.confirm, &item.repository.full_name)?;
+		let decision = prompt_repo_decision("Delete", args.confirm, &item.repository.full_name)?;
 		match decision {
-			RepoDecision::Delete => {
+			RepoDecision::Apply => {
 				if args.dry_run {
 					println!("Dry run: would delete {}", item.repository.full_name);
 				} else {
@@ -150,6 +153,90 @@ async fn run_delete(
 	Ok(())
 }
 
+async fn run_archive(
+	args: ArchiveArgs,
+	token: Option<String>,
+	config: &mut ConfigHandle,
+) -> Result<()> {
+	let gateway = build_gateway(&args.source, token)?;
+	let analysed = analyse(gateway.fetch().await?, config.config());
+	let mut matching: Vec<_> = analysed
+		.into_iter()
+		.filter(|item| item.action == args.filter)
+		.collect();
+
+	apply_limit(&mut matching, args.limit);
+
+	if matching.is_empty() {
+		println!(
+			"No repositories matched the {} filter.",
+			action_label(args.filter)
+		);
+		return Ok(());
+	}
+
+	if args.bulk {
+		print_bulk_overview(&matching, "archive");
+		if args.dry_run {
+			println!("Dry run complete — no API calls were made.");
+			return Ok(());
+		}
+		ensure_archive_confirmation(args.confirm, matching.len())?;
+		for item in &matching {
+			gateway.archive(&item.repository).await?;
+			println!("Archived {}", item.repository.full_name);
+		}
+		return Ok(());
+	}
+
+	println!(
+		"Interactive archive mode — {} candidate(s).",
+		matching.len()
+	);
+	for item in matching {
+		println!(
+			"- {} ({} days inactive, action: {})",
+			item.repository.full_name,
+			item.inactivity_days,
+			action_label(item.action)
+		);
+		let decision = prompt_repo_decision("Archive", args.confirm, &item.repository.full_name)?;
+		match decision {
+			RepoDecision::Apply => {
+				if args.dry_run {
+					println!("Dry run: would archive {}", item.repository.full_name);
+				} else {
+					gateway.archive(&item.repository).await?;
+					println!("Archived {}", item.repository.full_name);
+				}
+			}
+			RepoDecision::Skip => println!("Skipped {}", item.repository.full_name),
+			RepoDecision::Protect => {
+				let added = config.add_protected_repository(&item.repository.full_name);
+				if added {
+					config.save()?;
+					println!(
+						"Added {} to protected_repositories ({}).",
+						item.repository.full_name,
+						config.path().display()
+					);
+				} else {
+					println!(
+						"{} is already protected; skipping archive.",
+						item.repository.full_name
+					);
+				}
+			}
+		}
+	}
+
+	if args.dry_run {
+		println!("Dry run complete — no API calls were made.");
+	}
+
+	Ok(())
+}
+
 fn build_gateway(args: &SourceArgs, token: Option<String>) -> Result<RepositoryGateway> {
 	let config = args.to_config();
 	RepositoryGateway::new(config, token)
@@ -161,8 +248,8 @@ fn apply_limit<T>(items: &mut Vec<T>, limit: usize) {
 	}
 }
 
-fn print_bulk_overview(items: &[AnalysedRepo]) {
-	println!("About to delete {} repositories:", items.len());
+fn print_bulk_overview(items: &[AnalysedRepo], verb: &str) {
+	println!("About to {} {} repositories:", verb, items.len());
 	for item in items {
 		println!(
 			"- {} ({} days inactive, action: {})",
@@ -215,29 +302,43 @@ fn ensure_confirmation(skip: bool, count: usize) -> Result<()> {
 	Ok(())
 }
 
+fn ensure_archive_confirmation(skip: bool, count: usize) -> Result<()> {
+	if skip || count == 0 {
+		return Ok(());
+	}
+
+	if !prompt_yes_no(&format!("Archive {count} repositories?"))? {
+		bail!("Archive aborted");
+	}
+	Ok(())
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum RepoDecision {
-	Delete,
+	Apply,
 	Skip,
 	Protect,
 }
 
-fn prompt_repo_action(auto_confirm: bool, name: &str) -> Result<RepoDecision> {
+fn prompt_repo_decision(action: &str, auto_confirm: bool, name: &str) -> Result<RepoDecision> {
 	if auto_confirm {
-		return Ok(RepoDecision::Delete);
+		return Ok(RepoDecision::Apply);
 	}
 
 	loop {
-		print!("Delete {name}? [y/N/p]: ");
+		print!("{action} {name}? [y/N/p]: ");
 		io::stdout().flush()?;
 		let mut input = String::new();
 		io::stdin().read_line(&mut input)?;
 		let normalised = input.trim().to_lowercase();
 		match normalised.as_str() {
-			"y" | "yes" => return Ok(RepoDecision::Delete),
+			"y" | "yes" => return Ok(RepoDecision::Apply),
 			"p" | "protect" => return Ok(RepoDecision::Protect),
 			"" | "n" | "no" => return Ok(RepoDecision::Skip),
-			_ => println!("Please respond with y (delete), n (skip), or p (protect)."),
+			_ => println!(
+				"Please respond with y ({}), n (skip), or p (protect).",
+				action.to_lowercase()
+			),
 		}
 	}
 }

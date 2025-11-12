@@ -3,6 +3,7 @@ use std::{fs, path::PathBuf};
 use anyhow::{Context, Result, anyhow};
 use reqwest::{Client, Url, header};
 use serde::Deserialize;
+use serde_json::json;
 use time::OffsetDateTime;
 
 use crate::model::{RepoOwner, Repository};
@@ -64,6 +65,15 @@ impl RepositoryGateway {
 				"Cannot delete repositories when using an input fixture. Re-run with --dry-run or remove --input."
 			)),
 			DataSource::GitHub(client) => client.delete(&repo.owner.login, &repo.name).await,
+		}
+	}
+
+	pub async fn archive(&self, repo: &Repository) -> Result<()> {
+		match &self.data {
+			DataSource::File(_) => Err(anyhow!(
+				"Cannot archive repositories when using an input fixture. Re-run with --dry-run or remove --input."
+			)),
+			DataSource::GitHub(client) => client.archive(&repo.owner.login, &repo.name).await,
 		}
 	}
 }
@@ -144,6 +154,19 @@ impl GitHubClient {
 		self.http
 			.delete(url)
 			.headers(self.headers()?)
+			.send()
+			.await?
+			.error_for_status()?;
+		Ok(())
+	}
+
+	async fn archive(&self, owner: &str, name: &str) -> Result<()> {
+		let mut url = self.base.clone();
+		url.set_path(&format!("/repos/{owner}/{name}"));
+		self.http
+			.patch(url)
+			.headers(self.headers()?)
+			.json(&json!({ "archived": true }))
 			.send()
 			.await?
 			.error_for_status()?;

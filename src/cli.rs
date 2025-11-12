@@ -34,6 +34,8 @@ pub enum Command {
 	Suggest(SuggestArgs),
 	/// Delete repositories that match the selected filter with strong safeguards.
 	Delete(DeleteArgs),
+	/// Archive repositories that match the selected filter.
+	Archive(ArchiveArgs),
 }
 
 #[derive(Debug, Args, Clone)]
@@ -86,6 +88,32 @@ pub struct DeleteArgs {
 	pub bulk: bool,
 
 	/// Optional limit to guard against deleting too many repositories at once.
+	#[arg(long, default_value_t = 0)]
+	pub limit: usize,
+}
+
+#[derive(Debug, Args, Clone)]
+pub struct ArchiveArgs {
+	#[command(flatten)]
+	pub source: SourceArgs,
+
+	/// Only archive repositories matching this suggested action.
+	#[arg(long, value_enum, default_value_t = SuggestedAction::Archive)]
+	pub filter: SuggestedAction,
+
+	/// When set, only print what would happen without making any API calls.
+	#[arg(long)]
+	pub dry_run: bool,
+
+	/// Skip the interactive confirmation prompts.
+	#[arg(long)]
+	pub confirm: bool,
+
+	/// Allow archiving multiple repositories in a single run.
+	#[arg(long)]
+	pub bulk: bool,
+
+	/// Optional limit to guard against processing too many repositories at once.
 	#[arg(long, default_value_t = 0)]
 	pub limit: usize,
 }
