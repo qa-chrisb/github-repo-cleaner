@@ -4,6 +4,7 @@ use std::{
 };
 
 use anyhow::{Context, Result};
+use directories::ProjectDirs;
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -29,7 +30,7 @@ pub struct ConfigHandle {
 
 impl ConfigHandle {
 	pub fn load(explicit: Option<PathBuf>) -> Result<Self> {
-		let path = explicit.unwrap_or_else(|| PathBuf::from("config.toml"));
+		let path = explicit.unwrap_or_else(default_config_path);
 		if path.exists() {
 			let config = from_path(&path)?;
 			Ok(Self { data: config, path })
@@ -42,6 +43,13 @@ impl ConfigHandle {
 	}
 
 	pub fn save(&self) -> Result<()> {
+		if let Some(parent) = self.path.parent() {
+			if !parent.exists() {
+				fs::create_dir_all(parent).with_context(|| {
+					format!("Failed to create config directory {}", parent.display())
+				})?;
+			}
+		}
 		let payload = toml::to_string_pretty(&self.data)?;
 		fs::write(&self.path, payload)
 			.with_context(|| format!("Failed to write config file at {}", self.path.display()))
@@ -65,6 +73,15 @@ impl ConfigHandle {
 	pub fn path(&self) -> &Path {
 		&self.path
 	}
+}
+
+fn default_config_path() -> PathBuf {
+	if Path::new("config.toml").exists() {
+		return PathBuf::from("config.toml");
+	}
+	ProjectDirs::from("dev", "github-repo-cleaner", "github-repo-cleaner")
+		.map(|dirs| dirs.config_dir().join("config.toml"))
+		.unwrap_or_else(|| PathBuf::from("config.toml"))
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
